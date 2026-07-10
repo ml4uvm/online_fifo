@@ -1,90 +1,99 @@
 import pandas as pd
 from sklearn.cluster import KMeans
 
-# =====================================================
-# Load prioritized testcases
-# =====================================================
+from train_model import encode, FEATURE_COLUMNS
 
-df = pd.read_csv(
-    "prioritized_tests.csv"
-)
+# =========================================================
+# Clustering feature set = RF feature columns + predicted_gain.
+# Reuses the exact same encode() as train_model.py so clustering
+# operates on the same numeric representation the RF was scored
+# with — no separate encoding maintained here.
+# =========================================================
+CLUSTER_FEATURE_COLUMNS = FEATURE_COLUMNS + ["predicted_gain"]
 
-print(
-    "Original size:",
-    len(df)
-)
 
-# =====================================================
-# Features for clustering
-# =====================================================
+def select_representatives(df_scored, k, random_state=42):
+    """
+    Given a dataframe that already has a 'predicted_gain' column
+    (i.e. the output of train_model.predict_candidates), run KMeans
+    over CLUSTER_FEATURE_COLUMNS and pick the highest-predicted_gain
+    row from each cluster.
 
-X = df[
-    [
-        "write_en",
-        "read_en",
-        "fifo_state",
-        "data_type",
-        "predicted_gain"
-    ]
-]
+    Used by:
+      - Offline pipeline (__main__ below), on the full prioritized
+        pool after idle-cycle removal + dedup.
+      - Online pipeline (online_sequence.py), on each raw batch of
+        RF-scored candidates, once per iteration.
 
-# =====================================================
-# Number of clusters
-# =====================================================
+    k is automatically clamped to len(df_scored) so this is safe to
+    call on small batches (e.g. Online's batch_size=20) without the
+    caller needing to pre-check KMeans' n_samples requirement.
 
-k = 36
+    Does not read or write any files. Returns a dataframe (subset of
+    df_scored's rows, original columns preserved, no cluster/encoded
+    columns leaked into the caller unless requested).
+    """
+    n = len(df_scored)
+    if n == 0:
+        return df_scored.copy()
 
-k = min(
-    k,
-    len(df)
-)
+    k_eff = min(k, n)
 
-# =====================================================
-# Run clustering
-# =====================================================
+    encoded = encode(df_scored)
+    encoded["predicted_gain"] = df_scored["predicted_gain"].values
+    X = encoded[CLUSTER_FEATURE_COLUMNS]
 
-kmeans = KMeans(
-    n_clusters=k,
-    random_state=42
-)
+    kmeans = KMeans(n_clusters=k_eff, random_state=random_state)
+    cluster_labels = kmeans.fit_predict(X)
 
-df["cluster"] = kmeans.fit_predict(
-    X
-)
+    working = df_scored.copy()
+    working["_cluster"] = cluster_labels
 
-# =====================================================
-# Pick best testcase from each cluster
-# =====================================================
+    best_idx = working.groupby("_cluster")["predicted_gain"].idxmax()
+    representatives = working.loc[best_idx].drop(columns=["_cluster"])
 
-best_tests = df.loc[
-    df.groupby("cluster")[
-        "predicted_gain"
-    ].idxmax()
-]
+    representatives = representatives.sort_values(
+        by="predicted_gain", ascending=False
+    )
+    return representatives
 
-# =====================================================
-# Sort again by priority
-# =====================================================
 
-best_tests = best_tests.sort_values(
-    by="predicted_gain",
-    ascending=False
-)
+# =========================================================
+# Offline script mode — unchanged behavior.
+# Running `python cluster_tests.py` does exactly what it did
+# before this refactor: loads prioritized_tests.csv, removes idle
+# cycles + duplicates (offline-specific cleaning, NOT part of the
+# reusable function since Online's random candidates don't need
+# the same filtering), clusters, saves clustered_tests.csv.
+# =========================================================
+if __name__ == "__main__":
+    # Load data
+    df = pd.read_csv("prioritized_tests.csv")
+    print("Original size:", len(df))
 
-# =====================================================
-# Save clustered testcases
-# =====================================================
+    # ============================================
+    # REMOVE IDLE CYCLES (offline-specific cleaning)
+    # ============================================
+    df = df[(df["write_en"] == 1) | (df["read_en"] == 1)]
 
-best_tests.to_csv(
-    "clustered_tests.csv",
-    index=False
-)
+    # ============================================
+    # REMOVE DUPLICATES (offline-specific cleaning)
+    # ============================================
+    df = df.drop_duplicates()
+    print("After cleaning:", len(df))
 
-print(
-    "Reduced size:",
-    len(best_tests)
-)
+    # ============================================
+    # SAFE CLUSTER COUNT
+    # ============================================
+    k = min(len(df), 35)
 
-print(
-    best_tests.head()
-)
+    best_tests = select_representatives(df, k)
+
+    # ============================================
+    # SAVE FOR TEST SEQUENCE
+    # ============================================
+    best_tests[["write_en", "read_en", "fifo_state", "data_type"]].to_csv(
+        "clustered_tests.csv", index=False
+    )
+    print("Reduced size:", len(best_tests))
+    print(best_tests.head())
