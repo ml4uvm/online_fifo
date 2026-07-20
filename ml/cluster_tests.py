@@ -1,7 +1,14 @@
 import pandas as pd
 from sklearn.cluster import KMeans
 
-from train_model import encode, FEATURE_COLUMNS
+# Dual-mode import: works both when this file is run directly as the
+# offline script (`python cluster_tests.py` from inside ml/, where
+# train_model is a sibling on sys.path) and when imported as a package
+# member (`from ml.cluster_tests import ...`, used by online_sequence.py).
+try:
+    from train_model import encode, FEATURE_COLUMNS
+except ImportError:
+    from ml.train_model import encode, FEATURE_COLUMNS
 
 # =========================================================
 # Clustering feature set = RF feature columns + predicted_gain.
